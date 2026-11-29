@@ -1,75 +1,322 @@
-
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo, useCallback, useRef, Fragment } from 'react'
 import { Html5QrcodeScanner } from 'html5-qrcode'
 import API_URL from '../../config/api.js'
 import './library.css'
+import './library-interactive.css' // new: interactive floor plan styles (loads after library.css)
 
+/* ---------- Config ---------- */
 const BREAK_OPTIONS = [5, 10, 15, 20, 30]
 const QR_TEXT = 'SMART_ATLAS_LIBRARY'
+const PENDING_MINUTES = 5 // keep in sync with the backend
+const SEATS_PER_ROW = 9 // top row 1-9, bottom row 10-18 (seat ids unchanged)
+const STEPS = ['Seat', 'Time', 'Confirm', 'QR Code', 'Complete']
+const TIME_SLOTS = ['14:00', '15:00', '16:00']
 
+const WINGS = [
+  { id: 'left', label: 'LEFT SIDE', tables: [1, 2, 3, 4, 5, 6] },
+  { id: 'right', label: 'RIGHT SIDE', tables: [7, 8, 9, 10, 11, 12] }
+]
+const ALL_TABLES = WINGS.flatMap((w) => w.tables)
+
+// Demo data (replace with backend data when available)
+const STATIC_OCCUPIED = new Set([
+  'T1-S3', 'T1-S12', 'T3-S7', 'T5-S15',
+  'T7-S4', 'T8-S10', 'T10-S2', 'T12-S17'
+])
+
+const ROOM_BOOKINGS = {
+  1: { '14:00': 4, '15:00': 0, '16:00': 2 },
+  2: { '14:00': 6, '15:00': 0, '16:00': 0 }
+}
+
+const seatIdsOf = (table) =>
+  Array.from({ length: SEATS_PER_ROW * 2 }, (_, i) => `T${table}-S${i + 1}`)
+
+/* ---------- API helper ---------- */
+async function request(path, options, fallbackMessage) {
+  let response
+  try {
+    response = await fetch(`${API_URL}${path}`, options)
+  } catch {
+    throw new Error('Server connection failed!')
+  }
+  const data = await response.json().catch(() => ({}))
+  if (!response.ok || data.success === false) {
+    throw new Error(data.message || fallbackMessage)
+  }
+  return data
+}
+
+const jsonPost = (body, method = 'POST') => ({
+  method,
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body)
+})
+
+/* ---------- Scroll helper ---------- */
+// Finds whichever element actually scrolls (window, body, or an app container)
+function getScrollParent(node) {
+  let parent = node.parentElement
+  while (parent) {
+    const { overflowY } = getComputedStyle(parent)
+    if (/(auto|scroll|overlay)/.test(overflowY) && parent.scrollHeight > parent.clientHeight) {
+      return parent
+    }
+    parent = parent.parentElement
+  }
+  return null // fall back to window
+}
+
+function scrollToElement(element, offset = 20) {
+  const behavior = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'
+  const scroller = getScrollParent(element)
+
+  if (scroller) {
+    const top =
+      scroller.scrollTop +
+      element.getBoundingClientRect().top -
+      scroller.getBoundingClientRect().top -
+      offset
+    scroller.scrollTo({ top, behavior })
+  } else {
+    const top = element.getBoundingClientRect().top + window.scrollY - offset
+    window.scrollTo({ top, behavior })
+  }
+}
+
+/* ---------- Components ---------- */
+function Seat({ id, number, tableNumber, state, selected, onSelect, onHover }) {
+  const stateClass = state === 'break' ? 'on-break' : state
+  return (
+    <button
+      type="button"
+      className={`seat ${stateClass}${selected ? ' selected' : ''}`}
+      disabled={state !== 'available'}
+      aria-pressed={selected}
+      aria-label={`Table ${tableNumber}, seat ${number}, ${state}`}
+      onClick={() => onSelect(id)}
+      onMouseEnter={() => onHover?.(id)}
+      onMouseLeave={() => onHover?.(null)}
+      onFocus={() => onHover?.(id)}
+      onBlur={() => onHover?.(null)}
+    >
+      {number}
+    </button>
+  )
+}
+
+/* Overview: one compact tile per table with a live mini seat map */
+function TableTile({ tableNumber, getSeatState, selectedSeat, onOpen }) {
+  const ids = seatIdsOf(tableNumber)
+  const free = ids.filter((id) => getSeatState(id) === 'available').length
+  const ratio = free / ids.length
+  const level = ratio > 0.5 ? 'high' : ratio > 0.2 ? 'mid' : 'low'
+  const hasSelection = selectedSeat && ids.includes(selectedSeat)
+
+  return (
+    <button
+      type="button"
+      className={`tile tile-${level}${hasSelection ? ' tile-has-selection' : ''}`}
+      aria-label={`Table ${tableNumber}, ${free} of ${ids.length} seats free`}
+      onClick={() => onOpen(tableNumber)}
+    >
+      <span className="tile-title">TABLE {String(tableNumber).padStart(2, '0')}</span>
+      <span className="tile-dots" aria-hidden="true">
+        {ids.map((id) => {
+          const state = getSeatState(id)
+          return (
+            <i
+              key={id}
+              className={`mini ${state === 'break' ? 'on-break' : state}${
+                selectedSeat === id ? ' selected' : ''
+              }`}
+            />
+          )
+        })}
+      </span>
+      <span className="tile-meta">
+        <b>{free}</b> free
+        <span className="tile-bar"><span style={{ width: `${ratio * 100}%` }} /></span>
+      </span>
+    </button>
+  )
+}
+
+/* Detail: one table with large seats */
+function TableDetail({ tableNumber, getSeatState, selectedSeat, onSelect, onBack, onStep }) {
+  const [hovered, setHovered] = useState(null)
+
+  const renderRow = (from) => (
+    <div className="seat-row">
+      {Array.from({ length: SEATS_PER_ROW }, (_, i) => {
+        const number = from + i
+        const id = `T${tableNumber}-S${number}`
+        return (
+          <Seat
+            key={id}
+            id={id}
+            number={number}
+            tableNumber={tableNumber}
+            state={getSeatState(id)}
+            selected={selectedSeat === id}
+            onSelect={onSelect}
+            onHover={setHovered}
+          />
+        )
+      })}
+    </div>
+  )
+
+  const hint = hovered
+    ? `Seat ${hovered.split('-S')[1]} · ${getSeatState(hovered) === 'break' ? 'on break' : getSeatState(hovered)}`
+    : 'Hover or tap a seat'
+
+  return (
+    <div className="detail" key={tableNumber}>
+      <div className="detail-bar">
+        <button type="button" className="ghost-button" onClick={onBack}>← All tables</button>
+        <div className="detail-nav">
+          <button type="button" className="icon-button" aria-label="Previous table" onClick={() => onStep(-1)}>‹</button>
+          <strong>Table {tableNumber}</strong>
+          <button type="button" className="icon-button" aria-label="Next table" onClick={() => onStep(1)}>›</button>
+        </div>
+      </div>
+
+      <div className="detail-table table-group">
+        {renderRow(1)}
+        <div className="study-table"><span>TABLE {tableNumber}</span></div>
+        {renderRow(SEATS_PER_ROW + 1)}
+      </div>
+
+      <p className="detail-hint" aria-live="polite">{hint}</p>
+    </div>
+  )
+}
+
+function GroupRoom({ number, people, time, selected, onSelect }) {
+  const taken = people > 0
+  return (
+    <button
+      type="button"
+      className={`group-room ${taken ? 'room-occupied' : 'room-available'}${selected ? ' room-selected' : ''}`}
+      disabled={taken}
+      onClick={() => onSelect(number)}
+    >
+      <h3>GROUP ROOM 0{number}</h3>
+      <div className="room-capacity">{people}/6 PEOPLE</div>
+      <span className="room-status">{taken ? 'Reserved' : 'Available'}</span>
+      <small>{taken ? `${time} · ${people} people` : `${time} · Free`}</small>
+    </button>
+  )
+}
+
+/* ---------- Page ---------- */
 export default function LibraryPage() {
-  const [reservationId, setReservationId] = useState(null)
   const [selectedFloor, setSelectedFloor] = useState(1)
+  const [focusedTable, setFocusedTable] = useState(null)
   const [selectedSeat, setSelectedSeat] = useState(null)
-  const [startTime, setStartTime] = useState('10:00')
-  const [endTime, setEndTime] = useState('12:00')
-  const [reservationStep, setReservationStep] = useState(1)
-  const [reservations, setReservations] = useState([])
-  const [now, setNow] = useState(Date.now())
-  const [breakMinutes, setBreakMinutes] = useState(15)
   const [selectedRoom, setSelectedRoom] = useState(null)
   const [selectedTime, setSelectedTime] = useState('14:00')
+  const [startTime, setStartTime] = useState('10:00')
+  const [endTime, setEndTime] = useState('12:00')
+  const [step, setStep] = useState(1)
+  const [reservations, setReservations] = useState([])
+  const [breakMinutes, setBreakMinutes] = useState(15)
+  const [now, setNow] = useState(Date.now())
+  const [notice, setNotice] = useState('')
+  const flowRef = useRef(null)
+  const [reservationId, setReservationId] = useState(null) // pending hold waiting for the QR scan
+  const verifyingRef = useRef(false)
+  const [completed, setCompleted] = useState(null)
+  const [scrollTick, setScrollTick] = useState(0)
 
   const today = new Date().toLocaleDateString('tr-TR')
 
-  const occupiedSeats = [
-    'T1-S3', 'T1-S12', 'T3-S7', 'T5-S15',
-    'T7-S4', 'T8-S10', 'T10-S2', 'T12-S17'
-  ]
+  const notify = useCallback((message) => {
+    setNotice(message)
+    setTimeout(() => setNotice(''), 4000)
+  }, [])
 
-  const roomBookings = {
-    1: { '14:00': 4, '15:00': 0, '16:00': 2 },
-    2: { '14:00': 6, '15:00': 0, '16:00': 0 }
-  }
-
-  async function fetchReservations() {
+  /* --- data --- */
+  const fetchReservations = useCallback(async () => {
     try {
-      const response = await fetch(`${API_URL}/reservations`)
-      if (!response.ok) throw new Error('Reservation request failed')
-
-      const data = await response.json()
+      const data = await request('/reservations', undefined, 'Reservation request failed')
       if (Array.isArray(data)) setReservations(data)
     } catch (error) {
       console.error('Reservation update error:', error)
     }
-  }
+  }, [])
 
   useEffect(() => {
     fetchReservations()
     const interval = setInterval(fetchReservations, 2000)
     return () => clearInterval(interval)
-  }, [])
+  }, [fetchReservations])
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
   }, [])
 
+  // Unverified (pending) reservations only hold the seat; they are not shown as active
+  const activeReservations = useMemo(() => reservations.filter((r) => r.verified), [reservations])
+
+  const reservationBySeat = useMemo(() => {
+    const map = new Map()
+    reservations.forEach((r) => {
+      if (r.date === today) map.set(r.seatId, r)
+    })
+    return map
+  }, [reservations, today])
+
+  const getSeatState = useCallback(
+    (seatId) => {
+      const reservation = reservationBySeat.get(seatId)
+      if (reservation?.onBreak) return 'break'
+      if (reservation || STATIC_OCCUPIED.has(seatId)) return 'occupied'
+      return 'available'
+    },
+    [reservationBySeat]
+  )
+
+  const totalFree = useMemo(
+    () => ALL_TABLES.flatMap(seatIdsOf).filter((id) => getSeatState(id) === 'available').length,
+    [getSeatState]
+  )
+
+  /* --- keyboard: Esc = overview, ←/→ = previous/next table --- */
   useEffect(() => {
-    if (reservationStep !== 4) return
+    function onKey(e) {
+      if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return
+      if (e.key === 'Escape') setFocusedTable(null)
+      if (focusedTable === null) return
+      if (e.key === 'ArrowLeft') stepTable(-1)
+      if (e.key === 'ArrowRight') stepTable(1)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusedTable])
+
+  /* --- scroll to the reservation panel after Continue --- */
+  useEffect(() => {
+    if (!scrollTick || !flowRef.current) return
+    const id = setTimeout(() => scrollToElement(flowRef.current), 60)
+    return () => clearTimeout(id)
+  }, [scrollTick])
+
+  /* --- QR scanner --- */
+  useEffect(() => {
+    if (step !== 4) return
 
     const scanner = new Html5QrcodeScanner(
       'qr-reader',
-      {
-        fps: 10,
-        qrbox: { width: 250, height: 250 }
-      },
+      { fps: 10, qrbox: { width: 250, height: 250 } },
       false
     )
 
     scanner.render(
       (decodedText) => {
-        scanner.clear().catch(() => {})
         verifyQRCode(decodedText)
       },
       () => {}
@@ -78,210 +325,172 @@ export default function LibraryPage() {
     return () => {
       scanner.clear().catch(() => {})
     }
-  }, [reservationStep])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [step])
 
-  function getRoomPeople(roomNumber) {
-    return roomBookings[roomNumber]?.[selectedTime] ?? 0
+  /* --- actions --- */
+  function selectSeat(id) {
+    setSelectedSeat(id)
+    setSelectedRoom(null)
   }
 
-  function hasReservationConflict(seatId, start, end) {
-    return reservations.some((reservation) => {
-      if (reservation.seatId !== seatId) return false
-      if (reservation.date !== today) return false
+  function continueToTime() {
+    setStep(2)
+    setScrollTick((t) => t + 1) // the effect below scrolls once step 2 is rendered
+  }
 
-      return start < reservation.endTime &&
-        end > reservation.startTime
+  function selectRoom(number) {
+    setSelectedRoom(number)
+    setSelectedSeat(null)
+  }
+
+  function stepTable(direction) {
+    setFocusedTable((current) => {
+      if (current === null) return current
+      const index = ALL_TABLES.indexOf(current)
+      return ALL_TABLES[(index + direction + ALL_TABLES.length) % ALL_TABLES.length]
     })
+  }
+
+  function findSeatForMe() {
+    let best = null
+    ALL_TABLES.forEach((table) => {
+      const free = seatIdsOf(table).filter((id) => getSeatState(id) === 'available')
+      if (free.length && (!best || free.length > best.free.length)) best = { table, free }
+    })
+    if (!best) return notify('No seats are available right now.')
+    setFocusedTable(best.table)
+    selectSeat(best.free[0])
+  }
+
+  function changeFloor(floor) {
+    setSelectedFloor(floor)
+    setFocusedTable(null)
+    setSelectedSeat(null)
+    setSelectedRoom(null)
+  }
+
+  function hasConflict(seatId, start, end) {
+    return reservations.some(
+      (r) =>
+        r.seatId === seatId &&
+        r.date === today &&
+        start < r.endTime &&
+        end > r.startTime
+    )
+  }
+
+  function goToConfirm() {
+    if (startTime >= endTime) return notify('End time must be after start time.')
+    if (hasConflict(selectedSeat, startTime, endTime)) {
+      return notify('This seat is already reserved during this time.')
+    }
+    setStep(3)
+  }
+
+  // Step 3: the backend creates a PENDING reservation (holds the seat, unverified)
+  async function confirmReservation() {
+    try {
+      const data = await request(
+        '/reservations',
+        jsonPost({ seatId: selectedSeat, date: today, startTime, endTime }),
+        'Reservation failed!'
+      )
+      setReservationId(data.reservation.id)
+      setStep(4)
+      await fetchReservations()
+    } catch (error) {
+      notify(error.message)
+    }
+  }
+
+  // Leaving the QR step releases the held seat right away
+  async function cancelHold() {
+    if (reservationId) {
+      await request(`/reservations/${reservationId}`, { method: 'DELETE' }, '').catch(() => {})
+      setReservationId(null)
+      await fetchReservations()
+    }
+    setStep(3)
+  }
+
+  // A valid QR scan turns the pending hold into a real (verified) reservation
+  async function verifyQRCode(decodedText) {
+    if (verifyingRef.current) return
+    verifyingRef.current = true
+
+    try {
+      if (decodedText !== QR_TEXT) {
+        notify('Invalid library QR code!')
+        await new Promise((resolve) => setTimeout(resolve, 2000)) // cooldown, avoids toast spam
+        return
+      }
+
+      const data = await request(
+        '/verify-qr',
+        jsonPost({ reservationId, qrText: decodedText }),
+        'QR verification failed!'
+      )
+
+      setCompleted(data.reservation)
+      setReservationId(null)
+      setStep(5)
+      await fetchReservations()
+    } catch (error) {
+      if (error.message === 'Invalid reservation') {
+        notify(`Your seat hold expired (${PENDING_MINUTES} min). Please reserve again.`)
+        resetFlow()
+      } else {
+        notify(error.message)
+      }
+    } finally {
+      verifyingRef.current = false
+    }
   }
 
   async function toggleBreak(id, onBreak) {
     try {
-      const response = await fetch(
-        `${API_URL}/reservations/${id}/break`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            start: !onBreak,
-            minutes: breakMinutes
-          })
-        }
+      await request(
+        `/reservations/${id}/break`,
+        jsonPost({ start: !onBreak, minutes: breakMinutes }),
+        'Break action failed!'
       )
-
-      const data = await response.json().catch(() => ({}))
-
-      if (!response.ok || data.success === false) {
-        alert(data.message || 'Break action failed!')
-        return
-      }
-
       await fetchReservations()
     } catch (error) {
-      console.error('Break error:', error)
-      alert('Server connection failed!')
+      notify(error.message)
     }
   }
 
   async function checkOut(id) {
     try {
-      const response = await fetch(
-        `${API_URL}/reservations/${id}`,
-        { method: 'DELETE' }
-      )
-
-      const data = await response.json().catch(() => ({}))
-
-      if (!response.ok || data.success === false) {
-        alert(data.message || 'Exit failed!')
-        return
-      }
-
+      await request(`/reservations/${id}`, { method: 'DELETE' }, 'Exit failed!')
       await fetchReservations()
     } catch (error) {
-      console.error('Exit error:', error)
-      alert('Server connection failed!')
+      notify(error.message)
     }
+  }
+
+  function resetFlow() {
+    setSelectedSeat(null)
+    setReservationId(null)
+    setCompleted(null)
+    setStartTime('10:00')
+    setEndTime('12:00')
+    setStep(1)
   }
 
   function formatRemaining(endsAt) {
-    const totalSeconds = Math.max(
-      0,
-      Math.ceil((endsAt - now) / 1000)
-    )
-
-    const minutes = String(
-      Math.floor(totalSeconds / 60)
-    ).padStart(2, '0')
-
-    const seconds = String(
-      totalSeconds % 60
-    ).padStart(2, '0')
-
-    return `${minutes}:${seconds}`
+    const total = Math.max(0, Math.ceil((endsAt - now) / 1000))
+    const mm = String(Math.floor(total / 60)).padStart(2, '0')
+    const ss = String(total % 60).padStart(2, '0')
+    return `${mm}:${ss}`
   }
 
-  async function verifyQRCode(decodedText) {
-    if (decodedText !== QR_TEXT) {
-      alert('Invalid library QR code!')
-      return
-    }
-
-    try {
-      const response = await fetch(`${API_URL}/verify-qr`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          reservationId,
-          qrText: decodedText
-        })
-      })
-
-      const data = await response.json()
-
-      if (!response.ok || !data.success) {
-        alert(data.message || 'QR verification failed!')
-        return
-      }
-
-      setReservationStep(5)
-      await fetchReservations()
-    } catch (error) {
-      console.error('QR verification error:', error)
-      alert('Server connection failed!')
-    }
-  }
-
-  function renderTable(tableNumber) {
-    const seats = (side) => (
-      <div className="seat-row">
-        {Array.from({ length: 9 }, (_, index) => {
-          const seatNumber = side === 'top'
-            ? index + 1
-            : index + 10
-
-          const seatId = `T${tableNumber}-S${seatNumber}`
-
-          const reservation = reservations.find(
-            (r) => r.seatId === seatId && r.date === today
-          )
-
-          const isOnBreak = reservation?.onBreak
-          const isOccupied =
-            occupiedSeats.includes(seatId) || Boolean(reservation)
-
-          const isSelected = selectedSeat === seatId
-
-          return (
-            <button
-              key={seatId}
-              className={`seat ${
-                isOnBreak ? 'on-break' :
-                isOccupied ? 'occupied' : 'available'
-              } ${isSelected ? 'selected' : ''}`}
-              disabled={isOccupied}
-              onClick={() => {
-                setSelectedSeat(seatId)
-                setSelectedRoom(null)
-              }}
-              title={`${tableNumber}. masa - ${seatNumber}. koltuk`}
-            >
-              {seatNumber}
-            </button>
-          )
-        })}
-      </div>
-    )
-
-    return (
-      <div className="table-group" key={tableNumber}>
-        <div className="table-label">
-          TABLE {String(tableNumber).padStart(2, '0')}
-        </div>
-
-        {seats('top')}
-
-        <div className="study-table">
-          <span>TABLE {tableNumber}</span>
-        </div>
-
-        {seats('bottom')}
-      </div>
-    )
-  }
-
-  function renderRoom(roomNumber) {
-    const people = getRoomPeople(roomNumber)
-    const isOccupied = people > 0
-    const isSelected = selectedRoom === roomNumber
-
-    return (
-      <button
-        key={roomNumber}
-        className={`group-room ${
-          isOccupied ? 'room-occupied' : 'room-available'
-        } ${isSelected ? 'room-selected' : ''}`}
-        disabled={isOccupied}
-        onClick={() => {
-          setSelectedRoom(roomNumber)
-          setSelectedSeat(null)
-        }}
-      >
-        <h3>GROUP ROOM 0{roomNumber}</h3>
-        <div className="room-capacity">{people}/6 PEOPLE</div>
-        <span className="room-status">
-          {isOccupied ? 'Reserved' : 'Available'}
-        </span>
-        <small>
-          {isOccupied
-            ? `${selectedTime} · ${people} people`
-            : `${selectedTime} · Free`}
-        </small>
-      </button>
-    )
-  }
-
+  /* --- render --- */
   return (
     <div className="library-module">
+      {notice && <div className="lib-toast" role="status">{notice}</div>}
+
       <main className="main-content" id="library">
         <div className="page-heading">
           <div>
@@ -291,27 +500,15 @@ export default function LibraryPage() {
           </div>
 
           <div className="floor-selector">
-            <button
-              className={selectedFloor === 1 ? 'floor-active' : ''}
-              onClick={() => {
-                setSelectedFloor(1)
-                setSelectedSeat(null)
-                setSelectedRoom(null)
-              }}
-            >
-              Floor 1
-            </button>
-
-            <button
-              className={selectedFloor === 2 ? 'floor-active' : ''}
-              onClick={() => {
-                setSelectedFloor(2)
-                setSelectedSeat(null)
-                setSelectedRoom(null)
-              }}
-            >
-              Floor 2
-            </button>
+            {[1, 2].map((floor) => (
+              <button
+                key={floor}
+                className={selectedFloor === floor ? 'floor-active' : ''}
+                onClick={() => changeFloor(floor)}
+              >
+                Floor {floor}
+              </button>
+            ))}
           </div>
         </div>
 
@@ -324,38 +521,73 @@ export default function LibraryPage() {
               <span><i className="dot selected-dot" /> Selected</span>
             </div>
 
+            {/* Interactive floor plan */}
             <div className="library-map">
               <div className="map-label">LIBRARY FLOOR PLAN</div>
 
-              <div className="library-wings">
-                <section className="wing">
-                  <h3>LEFT SIDE</h3>
-                  <div className="table-grid">
-                    {Array.from({ length: 6 }, (_, i) =>
-                      renderTable(i + 1)
-                    )}
-                  </div>
-                </section>
+              <div className="map-toolbar">
+                <p>
+                  <strong>{totalFree}</strong> seats free ·{' '}
+                  {focusedTable === null ? 'tap a table to see its seats' : 'pick a seat'}
+                </p>
+                <button type="button" className="reserve-button" onClick={findSeatForMe}>
+                  Find me a seat
+                </button>
+              </div>
 
-                <div className="central-aisle">
-                  <span>WALKWAY</span>
+              {focusedTable === null ? (
+                <div className="plan-wings">
+                  {WINGS.map((w, i) => (
+                    <Fragment key={w.id}>
+                      {i === 1 && (
+                        <div className="central-aisle"><span>WALKWAY</span></div>
+                      )}
+                      <section className="wing">
+                        <h3>{w.label}</h3>
+                        <div className="plan-tables">
+                          {w.tables.map((tableNumber) => (
+                            <TableTile
+                              key={tableNumber}
+                              tableNumber={tableNumber}
+                              getSeatState={getSeatState}
+                              selectedSeat={selectedSeat}
+                              onOpen={setFocusedTable}
+                            />
+                          ))}
+                        </div>
+                      </section>
+                    </Fragment>
+                  ))}
                 </div>
+              ) : (
+                <TableDetail
+                  tableNumber={focusedTable}
+                  getSeatState={getSeatState}
+                  selectedSeat={selectedSeat}
+                  onSelect={selectSeat}
+                  onBack={() => setFocusedTable(null)}
+                  onStep={stepTable}
+                />
+              )}
 
-                <section className="wing">
-                  <h3>RIGHT SIDE</h3>
-                  <div className="table-grid">
-                    {Array.from({ length: 6 }, (_, i) =>
-                      renderTable(i + 7)
-                    )}
+              <div className="map-footer">MAIN LIBRARY · FLOOR 1</div>
+
+              {selectedSeat && step === 1 && (
+                <div className="lib-selection-bar">
+                  <span>Selected <strong>{selectedSeat}</strong></span>
+                  <div>
+                    <button type="button" className="ghost-button on-dark" onClick={() => setSelectedSeat(null)}>
+                      Clear
+                    </button>
+                    <button type="button" className="reserve-button" onClick={continueToTime}>
+                      Continue
+                    </button>
                   </div>
-                </section>
-              </div>
-
-              <div className="map-footer">
-                MAIN LIBRARY · FLOOR 1
-              </div>
+                </div>
+              )}
             </div>
 
+            {/* Group rooms */}
             <section className="group-rooms-section">
               <div className="rooms-heading">
                 <div>
@@ -374,55 +606,59 @@ export default function LibraryPage() {
                       setSelectedRoom(null)
                     }}
                   >
-                    <option value="14:00">14:00 - 15:00</option>
-                    <option value="15:00">15:00 - 16:00</option>
-                    <option value="16:00">16:00 - 17:00</option>
+                    {TIME_SLOTS.map((slot, i) => (
+                      <option key={slot} value={slot}>
+                        {slot} - {TIME_SLOTS[i + 1] ?? '17:00'}
+                      </option>
+                    ))}
                   </select>
                 </div>
               </div>
 
               <div className="group-rooms">
-                {renderRoom(1)}
+                <GroupRoom
+                  number={1}
+                  people={ROOM_BOOKINGS[1][selectedTime] ?? 0}
+                  time={selectedTime}
+                  selected={selectedRoom === 1}
+                  onSelect={selectRoom}
+                />
                 <div className="room-distance">
                   <span>100 m</span>
                   <small>Walkway</small>
                 </div>
-                {renderRoom(2)}
+                <GroupRoom
+                  number={2}
+                  people={ROOM_BOOKINGS[2][selectedTime] ?? 0}
+                  time={selectedTime}
+                  selected={selectedRoom === 2}
+                  onSelect={selectRoom}
+                />
               </div>
             </section>
 
-            <div className="selection-panel reservation-container">
+            {/* Reservation flow */}
+            <div className="selection-panel reservation-container" ref={flowRef}>
               <div className="reservation-progress">
-                {['Seat', 'Time', 'Confirm', 'QR Code', 'Complete'].map(
-                  (step, index) => (
-                    <div
-                      key={step}
-                      className={`progress-step ${
-                        reservationStep >= index + 1
-                          ? 'step-active' : ''
-                      }`}
-                    >
-                      <span>{index + 1}</span>
-                      <small>{step}</small>
-                    </div>
-                  )
-                )}
+                {STEPS.map((label, index) => (
+                  <div
+                    key={label}
+                    className={`progress-step ${step >= index + 1 ? 'step-active' : ''}`}
+                  >
+                    <span>{index + 1}</span>
+                    <small>{label}</small>
+                  </div>
+                ))}
               </div>
 
-              {reservationStep === 1 && (
+              {step === 1 && (
                 <div className="reservation-content">
                   <h3>Seat Selection</h3>
-
                   {selectedSeat ? (
                     <>
                       <p>Selected seat: <strong>{selectedSeat}</strong></p>
                       <p>Reservation date: {today}</p>
-                      <button
-                        className="reserve-button"
-                        onClick={() => setReservationStep(2)}
-                      >
-                        Continue
-                      </button>
+                      <button className="reserve-button" onClick={continueToTime}>Continue</button>
                     </>
                   ) : (
                     <p>Please select an available seat from the library map.</p>
@@ -430,7 +666,7 @@ export default function LibraryPage() {
                 </div>
               )}
 
-              {reservationStep === 2 && (
+              {step === 2 && (
                 <div className="reservation-content">
                   <h3>Select Date &amp; Time</h3>
                   <p>Seat: {selectedSeat}</p>
@@ -439,182 +675,102 @@ export default function LibraryPage() {
                   <div className="reservation-times">
                     <div>
                       <label>Start time</label>
-                      <input
-                        type="time"
-                        value={startTime}
-                        onChange={(e) => setStartTime(e.target.value)}
-                      />
+                      <input type="time" value={startTime} onChange={(e) => setStartTime(e.target.value)} />
                     </div>
-
                     <div>
                       <label>End time</label>
-                      <input
-                        type="time"
-                        value={endTime}
-                        onChange={(e) => setEndTime(e.target.value)}
-                      />
+                      <input type="time" value={endTime} onChange={(e) => setEndTime(e.target.value)} />
                     </div>
                   </div>
 
-                  <button
-                    className="reserve-button"
-                    onClick={() => {
-                      if (startTime >= endTime) {
-                        alert('End time must be after start time.')
-                        return
-                      }
-
-                      if (
-                        hasReservationConflict(
-                          selectedSeat,
-                          startTime,
-                          endTime
-                        )
-                      ) {
-                        alert('This seat is already reserved during this time.')
-                        return
-                      }
-
-                      setReservationStep(3)
-                    }}
-                  >
-                    Continue
-                  </button>
+                  <button className="reserve-button" onClick={goToConfirm}>Continue</button>
                 </div>
               )}
 
-              {reservationStep === 3 && (
+              {step === 3 && (
                 <div className="reservation-content">
                   <h3>Confirm Reservation</h3>
-
                   <div className="reservation-summary">
                     <p>Seat: {selectedSeat}</p>
                     <p>Date: {today}</p>
                     <p>Time: {startTime} - {endTime}</p>
                   </div>
-
-                  <button
-                    className="reserve-button"
-                    onClick={async () => {
-                      try {
-                        const response = await fetch(
-                          `${API_URL}/reservations`,
-                          {
-                            method: 'POST',
-                            headers: {
-                              'Content-Type': 'application/json'
-                            },
-                            body: JSON.stringify({
-                              seatId: selectedSeat,
-                              date: today,
-                              startTime,
-                              endTime
-                            })
-                          }
-                        )
-
-                        const data = await response.json()
-
-                        if (!response.ok || !data.success) {
-                          alert(data.message || 'Reservation failed!')
-                          return
-                        }
-
-                        setReservationId(data.reservation.id)
-                        setReservationStep(4)
-                        await fetchReservations()
-                      } catch (error) {
-                        console.error('Reservation error:', error)
-                        alert('Server connection failed!')
-                      }
-                    }}
-                  >
-                    Confirm &amp; Continue
+                  <button className="reserve-button" onClick={confirmReservation}>
+                    Confirm &amp; scan QR
                   </button>
                 </div>
               )}
 
-              {reservationStep === 4 && (
+              {step === 4 && (
                 <div className="reservation-content">
                   <h3>QR Code Verification</h3>
-                  <p>Please scan the fixed QR code in the library.</p>
-                  <div id="qr-reader"></div>
+                  <p>Scan the QR code at the library within {PENDING_MINUTES} minutes. Your seat is only held until then and becomes a reservation after a successful scan.</p>
+                  <div id="qr-reader" />
+                  <button type="button" className="ghost-button" onClick={cancelHold}>
+                    ← Back
+                  </button>
                 </div>
               )}
 
-              {reservationStep === 5 && (
+              {step === 5 && (
                 <div className="reservation-content">
                   <h3>Reservation Completed</h3>
                   <div className="success-icon">✓</div>
                   <h2>Confirmed</h2>
                   <p>Your seat has been successfully reserved.</p>
-
                   <div className="reservation-summary">
-                    <p>Seat: {selectedSeat}</p>
-                    <p>Date: {today}</p>
-                    <p>Time: {startTime} - {endTime}</p>
+                    <p>Seat: {completed?.seatId ?? selectedSeat}</p>
+                    <p>Date: {completed?.date ?? today}</p>
+                    <p>Time: {completed?.startTime ?? startTime} - {completed?.endTime ?? endTime}</p>
                   </div>
-
-                  <button
-                    className="reserve-button"
-                    onClick={() => {
-                      setSelectedSeat(null)
-                      setReservationId(null)
-                      setStartTime('10:00')
-                      setEndTime('12:00')
-                      setReservationStep(1)
-                    }}
-                  >
-                    New Reservation
-                  </button>
+                  <button className="reserve-button" onClick={resetFlow}>New Reservation</button>
                 </div>
               )}
             </div>
 
-            <div className="selection-panel">
-              <div>
-                <h3>Active Reservations (Transaction via QR)</h3>
+            {/* Active reservations */}
+            <div className="selection-panel res-panel">
+              <div className="res-panel-inner">
+                <h3>Active Reservations</h3>
 
-                {reservations.length === 0 ? (
+                {activeReservations.length === 0 ? (
                   <p>No active reservations.</p>
                 ) : (
-                  reservations.map((r) => (
-                    <p key={r.id}>
-                      {r.seatId} · {r.startTime} - {r.endTime}
-                      {r.onBreak
-                        ? ` · On break (${formatRemaining(r.breakEndsAt)} left)`
-                        : ''}{' '}
+                  <ul className="res-list">
+                    {activeReservations.map((r) => (
+                      <li key={r.id} className="res-item">
+                        <div className="res-info">
+                          <strong>{r.seatId}</strong>
+                          <span>{r.startTime} - {r.endTime}</span>
+                          {r.onBreak && (
+                            <span className="res-badge">
+                              On break · {formatRemaining(r.breakEndsAt)} left
+                            </span>
+                          )}
+                        </div>
 
-                      {!r.onBreak && (
-                        <select
-                          value={breakMinutes}
-                          onChange={(e) =>
-                            setBreakMinutes(Number(e.target.value))
-                          }
-                        >
-                          {BREAK_OPTIONS.map((minutes) => (
-                            <option key={minutes} value={minutes}>
-                              {minutes} min
-                            </option>
-                          ))}
-                        </select>
-                      )}{' '}
-
-                      <button
-                        className="reserve-button"
-                        onClick={() => toggleBreak(r.id, r.onBreak)}
-                      >
-                        {r.onBreak ? 'End the break' : 'Give break'}
-                      </button>{' '}
-
-                      <button
-                        className="reserve-button"
-                        onClick={() => checkOut(r.id)}
-                      >
-                        Exit
-                      </button>
-                    </p>
-                  ))
+                        <div className="res-actions">
+                          {!r.onBreak && (
+                            <select
+                              aria-label="Break length"
+                              value={breakMinutes}
+                              onChange={(e) => setBreakMinutes(Number(e.target.value))}
+                            >
+                              {BREAK_OPTIONS.map((m) => (
+                                <option key={m} value={m}>{m} min</option>
+                              ))}
+                            </select>
+                          )}
+                          <button className="reserve-button" onClick={() => toggleBreak(r.id, r.onBreak)}>
+                            {r.onBreak ? 'End the break' : 'Give break'}
+                          </button>
+                          <button className="reserve-button danger" onClick={() => checkOut(r.id)}>
+                            Exit
+                          </button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
                 )}
               </div>
             </div>

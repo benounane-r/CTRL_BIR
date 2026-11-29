@@ -46,7 +46,7 @@ function App() {
   // Sunucudan rezervasyonları çeker (liste değilse state'e dokunmaz)
   async function fetchReservations() {
     try {
-      const response = await fetch(`${API_URL}/api/reservations`)
+      const response = await fetch(`${API_URL}/reservations`)
       const data = await response.json()
 
       if (Array.isArray(data)) {
@@ -122,7 +122,7 @@ function App() {
   // Mola başlat / bitir (sunucuda yapılır)
   async function toggleBreak(id, onBreak) {
     try {
-      const response = await fetch(`${API_URL}/api/reservations/${id}/break`, {
+      const response = await fetch(`${API_URL}/reservations/${id}/break`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json'
@@ -150,7 +150,7 @@ function App() {
   // Çıkış yap: rezervasyonu sunucudan sil
   async function checkOut(id) {
     try {
-      const response = await fetch(`${API_URL}/api/reservations/${id}`, {
+      const response = await fetch(`${API_URL}/reservations/${id}`, {
         method: 'DELETE'
       })
 
@@ -182,7 +182,7 @@ function App() {
     }
 
     try {
-      const response = await fetch(`${API_URL}/api/verify-qr`, {
+      const response = await fetch(`${API_URL}/verify-qr`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json'
