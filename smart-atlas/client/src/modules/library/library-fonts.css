@@ -1,0 +1,80 @@
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap');
+
+/* ================================
+   SMART ATLAS — LIBRARY (typography only)
+   Import LAST (after library.css and library-interactive.css).
+   Colors, spacing and layout are untouched.
+   To go back to the old look, delete the import line for this file.
+================================ */
+
+.library-module {
+  --lib-font: 'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', Arial, sans-serif;
+  font-family: var(--lib-font);
+}
+
+.library-module button,
+.library-module input,
+.library-module select,
+.library-module textarea {
+  font-family: var(--lib-font);
+}
+
+/* Headings: the serif (Georgia) is replaced by the same sans family */
+.library-module .page-heading h2,
+.library-module .rooms-heading h2,
+.library-module .reservation-content h3,
+.library-module .reservation-content h2,
+.library-module .coming-soon h2,
+.library-module .detail-nav strong {
+  font-family: var(--lib-font);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.library-module .page-heading h2 { font-size: clamp(30px, 4vw, 38px); }
+.library-module .rooms-heading h2 { font-size: 23px; }
+.library-module .reservation-content h3 { font-size: 22px; }
+.library-module .reservation-content h2 { font-size: 26px; }
+.library-module .coming-soon h2 { font-size: 28px; }
+.library-module .detail-nav strong { font-size: 18px; }
+
+/* Small labels: wide-tracked ALL CAPS -> normal sentence case */
+.library-module .eyebrow,
+.library-module .map-label,
+.library-module .map-footer,
+.library-module .wing h3,
+.library-module .tile-title,
+.library-module .table-label,
+.library-module .study-table span,
+.library-module .central-aisle span,
+.library-module .group-room h3,
+.library-module .room-capacity {
+  text-transform: lowercase;
+  letter-spacing: 0.01em;
+  font-weight: 600;
+}
+
+.library-module .eyebrow::first-letter,
+.library-module .map-label::first-letter,
+.library-module .map-footer::first-letter,
+.library-module .wing h3::first-letter,
+.library-module .tile-title::first-letter,
+.library-module .table-label::first-letter,
+.library-module .study-table span::first-letter,
+.library-module .central-aisle span::first-letter,
+.library-module .group-room h3::first-letter,
+.library-module .room-capacity::first-letter {
+  text-transform: uppercase;
+}
+
+/* Sizes were tuned for tiny caps; sentence case reads better a bit larger */
+.library-module .eyebrow { font-size: 12px; }
+.library-module .map-label,
+.library-module .map-footer { font-size: 12px; }
+.library-module .wing h3 { font-size: 13px; }
+.library-module .tile-title,
+.library-module .table-label { font-size: 12px; }
+.library-module .study-table span { font-size: 11px; }
+.library-module .central-aisle span { font-size: 11px; }
+.library-module .group-room h3 { font-size: 14px; }
+.library-module .room-capacity { font-weight: 700; }

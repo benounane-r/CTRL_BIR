@@ -3,6 +3,7 @@ import { Html5QrcodeScanner } from 'html5-qrcode'
 import API_URL from '../../config/api.js'
 import './library.css'
 import './library-interactive.css' // new: interactive floor plan styles (loads after library.css)
+import './library-fonts.css'
 
 /* ---------- Config ---------- */
 const BREAK_OPTIONS = [5, 10, 15, 20, 30]
